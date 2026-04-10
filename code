@@ -1,0 +1,1205 @@
+"""
+Bridger: WESTERN Macro v1.50 — by DevoExplorer
+AFK Fishing  •  QTE Bot
+"""
+import tkinter as tk
+import tkinter.ttk as ttk
+import threading, time, json, os, sys, ctypes, ctypes.wintypes, keyboard, webbrowser, gc
+import pyautogui, numpy as np
+from PIL import ImageGrab
+
+# ── DPI AWARENESS — get real screen resolution regardless of Windows scaling ──
+try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except: 
+    try: ctypes.windll.user32.SetProcessDPIAware()
+    except: pass
+
+# ── AUDIO ─────────────────────────────────────────────────────
+_AUDIO_OK = False
+try:
+    import pyaudiowpatch as pyaudio
+    _AUDIO_OK = True
+except ImportError:
+    try:
+        import pyaudio
+        _AUDIO_OK = True
+    except ImportError:
+        pass
+
+user32 = ctypes.windll.user32
+
+# ── HELPERS ───────────────────────────────────────────────────
+def win_press(key, delay=0.06):
+    keyboard.press(key); time.sleep(delay); keyboard.release(key)
+
+
+def sample(x, y):
+    try: return ImageGrab.grab(bbox=(x, y, x+1, y+1)).getpixel((0, 0))[:3]
+    except: return (0, 0, 0)
+
+
+def bright(rgb):
+    return (int(rgb[0]) + int(rgb[1]) + int(rgb[2])) // 3
+
+def play_sound(kind="start"):
+    import winsound
+    try:
+        if kind == "start":
+            threading.Thread(target=lambda: winsound.Beep(800, 150), daemon=True).start()
+        elif kind == "stop":
+            threading.Thread(target=lambda: winsound.Beep(400, 150), daemon=True).start()
+        elif kind == "fish":
+            threading.Thread(target=lambda: (winsound.Beep(600, 80), time.sleep(0.03), winsound.Beep(900, 80)), daemon=True).start()
+        elif kind == "rare":
+            threading.Thread(target=lambda: (winsound.Beep(900, 100), time.sleep(0.05), winsound.Beep(1100, 100), time.sleep(0.05), winsound.Beep(1300, 150)), daemon=True).start()
+    except: pass
+
+_roblox_center_cache = [None, 0]
+
+def get_roblox_center():
+    """Get center point for QTE detection.
+    Priority: QTE box > screen center.
+    Screen center works for fullscreen/maximized Roblox on primary monitor."""
+    if _qte_box["active"]:
+        return _qte_box["x"] + _qte_box["w"] // 2, _qte_box["y"] + _qte_box["h"] // 2
+    return user32.GetSystemMetrics(0) // 2, user32.GetSystemMetrics(1) // 2
+
+def check_qte_center():
+    """Check if QTE circle is visible near screen center.
+    Returns 'white', 'green', or 'none'.
+    
+    Uses ring contrast analysis: the QTE dark circle creates extreme contrast
+    (std > 65) in the ring 15-40px from center. Speech bubbles and normal
+    gameplay have much lower contrast (std < 45)."""
+    cx, cy = get_roblox_center()
+    try:
+        r = 50
+        img = ImageGrab.grab(bbox=(cx-r, cy-r, cx+r, cy+r))
+        arr = np.array(img)[:,:,:3]
+        
+        # Green flash check
+        if int(np.sum((arr[:,:,1] > 130) & (arr[:,:,0] < 100) & (arr[:,:,2] < 100))) > 50:
+            del img, arr
+            return "green"
+        
+        gray = arr.mean(axis=2)
+        del arr
+        
+        # Quick white pixel check
+        white_count = int(np.sum(gray > 200))
+        if white_count < 150:
+            del img, gray
+            return "none"
+        
+        # Ring contrast check — the QTE dark circle creates high contrast
+        # in the ring 15-40px from center (dark bg + white letter = high std)
+        # Speech bubbles / water / terrain have much lower std
+        h, w = gray.shape
+        y, x = np.ogrid[:h, :w]
+        dist = np.sqrt((x - w//2)**2 + (y - h//2)**2)
+        ring = (dist > 15) & (dist < 40)
+        ring_std = float(gray[ring].std())
+        del img, gray, dist, ring
+        
+        if ring_std < 55:
+            return "none"  # low contrast = not a QTE circle
+        
+        return "white"
+    except: return "none"
+
+
+def read_qte_letter_fast(size=100):
+    """FAST letter recognition using position-invariant pixel analysis.
+    Filters out sparse pixel rows/cols caused by circle shake animation.
+    Runs in ~3-5ms."""
+    cx, cy = get_roblox_center()
+    half = size // 2
+    try:
+        img = ImageGrab.grab(bbox=(cx-half, cy-half, cx+half, cy+half))
+        gray = np.array(img.convert("L"))
+        del img  # free PIL image immediately
+        mask = gray > 200
+        total_raw = int(np.sum(mask))
+        
+        if total_raw < 100:
+            del gray, mask
+            return ""
+        
+        row_counts = np.sum(mask, axis=1)
+        col_counts = np.sum(mask, axis=0)
+        valid_rows = row_counts >= 8
+        valid_cols = col_counts >= 8
+        del row_counts, col_counts
+        
+        clean_mask = mask.copy()
+        del mask
+        clean_mask[~valid_rows, :] = False
+        clean_mask[:, ~valid_cols] = False
+        del valid_rows, valid_cols, gray
+        
+        total = int(np.sum(clean_mask))
+        if total < 100:
+            del clean_mask
+            return ""
+        
+        rows = np.any(clean_mask, axis=1)
+        cols = np.any(clean_mask, axis=0)
+        row_indices = np.where(rows)[0]
+        col_indices = np.where(cols)[0]
+        if len(row_indices) == 0 or len(col_indices) == 0:
+            del clean_mask
+            return ""
+        
+        rmin, rmax = row_indices[0], row_indices[-1]
+        cmin, cmax = col_indices[0], col_indices[-1]
+        
+        bbox_h = rmax - rmin + 1
+        bbox_w = cmax - cmin + 1
+        if bbox_w < 5 or bbox_h < 5:
+            del clean_mask
+            return ""
+        
+        letter = clean_mask[rmin:rmax+1, cmin:cmax+1]
+        del clean_mask
+        lh, lw = letter.shape
+        mid_y = lh // 2
+        mid_x = lw // 2
+        
+        aspect = bbox_h / bbox_w
+        density = total / (bbox_h * bbox_w)
+        top_ratio = int(np.sum(letter[:mid_y, :])) / total
+        br_ratio = int(np.sum(letter[mid_y:, mid_x:])) / total
+        del letter
+        
+        # Minimum total pixels — real QTE letters have 900+
+        # Minimum pixels — new font has ~170-980, old had ~1000-1400
+        if total < 80:
+            return ""
+        
+        # F: high aspect AND very low bottom-right
+        if aspect > 1.25 and br_ratio < 0.15:
+            return "F"
+        # T: highest top_ratio AND low bottom-right
+        if top_ratio > 0.55 and br_ratio < 0.25:
+            return "T"
+        # R: moderate top, moderate bottom-right
+        if top_ratio > 0.44 and br_ratio >= 0.15 and br_ratio < 0.28:
+            return "R"
+        # G: lowest top_ratio, highest bottom-right
+        if top_ratio < 0.45 and br_ratio > 0.25:
+            return "G"
+        return ""  # unknown shape — don't guess
+    except:
+        return ""
+
+
+def is_roblox_focused():
+    hwnd = user32.GetForegroundWindow()
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, buf, 256)
+    return "roblox" in buf.value.lower()
+
+class ToolTip:
+    def __init__(self, widget, text, delay=800):
+        self.widget=widget; self.text=text; self.delay=delay; self.tip=None; self._id=None
+        widget.bind("<Enter>",self._schedule); widget.bind("<Leave>",self._cancel)
+    def _schedule(self,e=None): self._cancel(); self._id=self.widget.after(self.delay,self._show)
+    def _cancel(self,e=None):
+        if self._id: self.widget.after_cancel(self._id); self._id=None
+        if self.tip: self.tip.destroy(); self.tip=None
+    def _show(self):
+        x=self.widget.winfo_rootx()+20; y=self.widget.winfo_rooty()+self.widget.winfo_height()+4
+        self.tip=tw=tk.Toplevel(self.widget); tw.wm_overrideredirect(True); tw.wm_geometry(f"+{x}+{y}"); tw.attributes("-topmost",True)
+        tk.Label(tw,text=self.text,bg="#1a1a24",fg="#cccccc",font=("Consolas",8),relief="solid",borderwidth=1,padx=6,pady=3,wraplength=260,justify="left").pack()
+
+
+# ── CONFIG ────────────────────────────────────────────────────
+def cfg_path():
+    base = os.path.dirname(sys.executable) if getattr(sys,'frozen',False) else os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "bridger_settings.json")
+
+THEMES = {
+    "default":    {"BG":"#0d0d0f","CARD":"#16161a","ACC":"#c9943a","ACC2":"#e8b84a","FG":"#f0f0f0","DIM":"#6b6b7a","ENT":"#0a0a0d"},
+    "outlaw":     {"BG":"#0d0800","CARD":"#1a1200","ACC":"#ff6a00","ACC2":"#ff9a3c","FG":"#ffe8cc","DIM":"#7a4a20","ENT":"#140900"},
+    "lawman":     {"BG":"#000a0d","CARD":"#001520","ACC":"#4a90d9","ACC2":"#6ab0f0","FG":"#e0f0ff","DIM":"#2a5070","ENT":"#000608"},
+    "blood-moon": {"BG":"#0d0000","CARD":"#1a0505","ACC":"#ff1a1a","ACC2":"#8b0000","FG":"#ffd0d0","DIM":"#6b2a2a","ENT":"#080000"},
+    "desert":     {"BG":"#0f0c06","CARD":"#1a1508","ACC":"#d4a857","ACC2":"#b8923e","FG":"#f5e6c8","DIM":"#7a6a40","ENT":"#0a0804"},
+    "matrix":     {"BG":"#000d00","CARD":"#001a00","ACC":"#00ff41","ACC2":"#00cc33","FG":"#00ff41","DIM":"#005500","ENT":"#000800"},
+    "frost":      {"BG":"#d0d8e0","CARD":"#e0e8f0","ACC":"#1a7fff","ACC2":"#0a4aaa","FG":"#0a1a2a","DIM":"#4a6a8a","ENT":"#c0ccd8"},
+    "void":       {"BG":"#08000d","CARD":"#100018","ACC":"#aa44ff","ACC2":"#cc77ff","FG":"#e8d0ff","DIM":"#5a3a7a","ENT":"#050008"},
+    "lightning":  {"BG":"#080808","CARD":"#111111","ACC":"#00cfff","ACC2":"#66e8ff","FG":"#e8f8ff","DIM":"#3a5a66","ENT":"#050505"},
+    "neon-pink":  {"BG":"#0d000d","CARD":"#1a0018","ACC":"#ff00ff","ACC2":"#ff66cc","FG":"#ffe0ff","DIM":"#6b2a6b","ENT":"#080008"},
+    "sunset":     {"BG":"#0d0806","CARD":"#1a1008","ACC":"#ff5e3a","ACC2":"#ff9a00","FG":"#fff0e0","DIM":"#7a5030","ENT":"#080503"},
+    "gold":       {"BG":"#0d0a00","CARD":"#1a1400","ACC":"#ffcc00","ACC2":"#ffaa00","FG":"#fff0c0","DIM":"#7a6000","ENT":"#080600"},
+}
+
+DEFAULTS = {
+    "start_key":"bracketleft","stop_key":"bracketright","close_key":"backslash",
+    "rod_slot":"2","use_bait":False,"bait_slot":"3",
+    "recast_delay":1.5,"audio_thresh":0.015,
+    "bob_x":0,"bob_y":0,"qte_size":100,
+    "min_wait_bait":6.5,"min_wait_nobait":17.5,
+    "ui_theme":"default","sounds_enabled":True,
+    "overlay_opacity":0.88,"counter_qte":False,
+    "qte_box_x":0,"qte_box_y":0,"qte_box_w":120,"qte_box_h":120,
+}
+
+# Global QTE box position — updated by the overlay box when dragged
+_qte_box = {"active": False, "x": 0, "y": 0, "w": 120, "h": 120}
+
+def load_cfg():
+    try:
+        with open(cfg_path()) as f: o=dict(DEFAULTS); o.update(json.load(f)); return o
+    except: return dict(DEFAULTS)
+
+def save_cfg(s):
+    try:
+        with open(cfg_path(),"w") as f: json.dump(s,f,indent=2)
+    except: pass
+
+
+# ── AUDIO MONITOR ─────────────────────────────────────────────
+class AudioMonitor:
+    """Listens to system audio via WASAPI loopback.
+    Uses frequency analysis to only trigger on bite/splash sounds.
+    Rejects gunshots (too loud) and train whistles (wrong frequency band)."""
+
+    def __init__(self):
+        self.threshold = 0.015
+        self.triggered = False
+        self._running = False
+        self._error = None
+        self._device_name = ""
+
+    def start(self):
+        if not _AUDIO_OK:
+            self._error = "PyAudioWPatch not installed"
+            return
+        self._running = True; self.triggered = False; self._error = None
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def stop(self):
+        self._running = False
+
+    def reset(self):
+        self.triggered = False
+
+    def _listen(self):
+        pa = None; stream = None
+        try:
+            pa = pyaudio.PyAudio()
+
+            # Find the WASAPI host API
+            wasapi_idx = None
+            for i in range(pa.get_host_api_count()):
+                info = pa.get_host_api_info_by_index(i)
+                if "wasapi" in info.get("name","").lower():
+                    wasapi_idx = i; break
+
+            if wasapi_idx is None:
+                self._error = "No WASAPI host API found"
+                pa.terminate(); return
+
+            # Collect ALL WASAPI input devices
+            wasapi_inputs = []
+            for i in range(pa.get_device_count()):
+                d = pa.get_device_info_by_index(i)
+                if d.get("hostApi") == wasapi_idx and d.get("maxInputChannels", 0) > 0:
+                    wasapi_inputs.append(d)
+
+            if not wasapi_inputs:
+                self._error = "No WASAPI input devices"
+                pa.terminate(); return
+
+            # Find best loopback device (4 strategies)
+            loopback = None
+            for d in wasapi_inputs:
+                if "loopback" in d.get("name","").lower():
+                    loopback = d; break
+            if not loopback:
+                try:
+                    default_out_idx = pa.get_host_api_info_by_index(wasapi_idx).get("defaultOutputDevice", -1)
+                    if default_out_idx >= 0:
+                        default_name = pa.get_device_info_by_index(default_out_idx).get("name","").lower()
+                        for d in wasapi_inputs:
+                            if default_name and default_name in d.get("name","").lower():
+                                loopback = d; break
+                except: pass
+            if not loopback:
+                output_keywords = ["speaker", "headphone", "realtek", "output", "stereo mix",
+                                   "what u hear", "wave out", "mix", "monitor"]
+                for d in wasapi_inputs:
+                    name = d.get("name","").lower()
+                    for kw in output_keywords:
+                        if kw in name:
+                            loopback = d; break
+                    if loopback: break
+            if not loopback:
+                loopback = wasapi_inputs[0]
+
+            self._device_name = loopback.get("name", "unknown")
+            channels = max(1, int(loopback.get("maxInputChannels", 2)))
+            rate = int(loopback.get("defaultSampleRate", 44100))
+
+            stream = pa.open(
+                format=pyaudio.paFloat32,
+                channels=channels,
+                rate=rate,
+                input=True,
+                input_device_index=int(loopback["index"]),
+                frames_per_buffer=1024,
+            )
+
+            consecutive_loud = 0  # count consecutive loud chunks
+
+            while self._running:
+                try:
+                    data = stream.read(1024, exception_on_overflow=False)
+                    arr = np.frombuffer(data, dtype=np.float32)
+                    # If stereo, average channels
+                    if channels > 1:
+                        arr = arr.reshape(-1, channels).mean(axis=1)
+                    rms = float(np.sqrt(np.mean(arr ** 2)))
+
+                    if rms > self.threshold:
+                        # ── FREQUENCY ANALYSIS ──
+                        # Gunshots: rms > 0.15 (way louder than bite)
+                        if rms > 0.15:
+                            consecutive_loud += 1
+                            continue  # too loud = gunshot, skip
+
+                        # FFT to check frequency bands
+                        fft = np.abs(np.fft.rfft(arr))
+                        freqs = np.fft.rfftfreq(len(arr), 1.0/rate)
+                        total_energy = float(np.sum(fft**2))
+
+                        if total_energy > 0:
+                            # Energy in each band
+                            low = float(np.sum(fft[(freqs < 500)]**2))
+                            midlow = float(np.sum(fft[(freqs >= 500) & (freqs < 1500)]**2))
+
+                            low_r = low / total_energy
+                            midlow_r = midlow / total_energy
+
+                            # Train whistle: dominated by 500-1500 Hz (midlow > 0.40)
+                            # with low < 0.55
+                            if midlow_r > 0.40 and low_r < 0.55:
+                                consecutive_loud += 1
+                                continue  # train whistle frequency signature, skip
+
+                        # Sustained sound rejection (train whistle lasts 20+ chunks)
+                        consecutive_loud += 1
+                        if consecutive_loud > 8:
+                            continue  # sustained sound, not a bite splash
+
+                        # PASSED ALL FILTERS — this is a bite!
+                        self.triggered = True
+                    else:
+                        consecutive_loud = 0  # silence resets counter
+
+                except Exception:
+                    time.sleep(0.01)
+
+        except Exception as e:
+            self._error = str(e)
+        finally:
+            try:
+                if stream: stream.stop_stream(); stream.close()
+            except: pass
+            try:
+                if pa: pa.terminate()
+            except: pass
+
+
+# ── ENGINE ────────────────────────────────────────────────────
+class Engine:
+    def __init__(self):
+        self.running=False; self.log_cb=None; self.status_cb=None
+        self.cfg=None; self.catches=0; self.qte_count=0
+        self.audio=AudioMonitor(); self.app_ref=None
+
+    def start(self, cfg):
+        if self.running: return
+        self.cfg=cfg; self.running=True; self.catches=0; self.qte_count=0
+        if cfg.get("sounds_enabled",True): play_sound("start")
+        if cfg.get("bob_x",0)==0:
+            self.log("⚠ Calibrate bobber first! (FISHING SETUP)")
+        else:
+            self.audio.threshold = float(cfg.get("audio_thresh", 0.015))
+            self.audio.start()
+            time.sleep(0.5)  # let audio thread initialize
+            if self.audio._error:
+                self.log(f"⚠ Audio error: {self.audio._error}")
+                self.log("  Falling back to visual-only detection")
+            else:
+                dev = getattr(self.audio, '_device_name', 'unknown')
+                self.log(f"✓ Audio: {dev[:40]}")
+            threading.Thread(target=self._fish_loop, daemon=True).start()
+        if self.status_cb: self.status_cb(True)
+
+    def stop(self):
+        was=self.running; self.running=False
+        try: self.audio.stop()
+        except: pass
+        if was and self.cfg and self.cfg.get("sounds_enabled",True): play_sound("stop")
+        if self.status_cb: self.status_cb(False)
+
+    def log(self, m):
+        if self.log_cb: self.log_cb(m)
+
+    def _fish_loop(self):
+        """
+        FISHING CYCLE:
+        1. (Bait) press bait key → rod key
+        2. Move cursor to bobber point, click to cast
+        3. Wait for audio spike (splash sound) — primary detection
+        4. Click to reel in
+        5. QTE check → OCR letter (T/G/F/R) → press it
+        6. Wait, loop
+        """
+        cfg = self.cfg
+        rod_slot   = str(cfg.get("rod_slot","2")).strip()
+        use_bait   = bool(cfg.get("use_bait",False))
+        bait_slot  = str(cfg.get("bait_slot","3")).strip()
+        recast_dly = float(cfg.get("recast_delay",1.5))
+        bob_x      = int(cfg.get("bob_x",0))
+        bob_y      = int(cfg.get("bob_y",0))
+        qte_size   = int(cfg.get("qte_size",60))
+        has_audio   = self.audio._error is None and _AUDIO_OK
+
+        # QTE circle center is auto-detected via progress bar
+        qte_size   = int(cfg.get("qte_size",60))
+        min_wait = float(cfg.get("min_wait_bait", 6.5)) if use_bait else float(cfg.get("min_wait_nobait", 17.5))
+
+        self.log("=== FISHING STARTED ===")
+        self.log(f"  Rod={rod_slot}  Bait={'slot '+bait_slot if use_bait else 'OFF'}")
+        self.log(f"  Cast target=({bob_x},{bob_y})  Audio={'YES' if has_audio else 'NO'}")
+
+        while self.running:
+            try:
+                if not is_roblox_focused():
+                    time.sleep(1.0); continue
+
+                # ── BAIT ──
+                if use_bait:
+                    win_press(bait_slot, 0.08); time.sleep(0.2)
+                    win_press(rod_slot, 0.08); time.sleep(0.2)
+
+                # ── CAST (move to bobber spot, single click) ──
+                self.log(">> Cast")
+                user32.SetCursorPos(bob_x, bob_y)
+                time.sleep(0.15)
+                # Single click via mouse_event — NOT pyautogui (which double fires)
+                user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+                time.sleep(0.08)
+                user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+                time.sleep(1.5)  # bobber settles
+                if not self.running: break
+
+                # Reset audio and ignore any cast sounds
+                self.audio.reset()
+                time.sleep(0.3)
+                self.audio.reset()
+
+                # ── WAIT FOR BITE ──
+                # Minimum wait before listening — prevents false triggers from
+                # cast splash, gunshots, train whistle etc
+                self.log(f">> Waiting (min {min_wait:.0f}s)...")
+                t0 = time.time(); bite = False
+
+                while self.running and (time.time()-t0) < 40.0:
+                    elapsed = time.time() - t0
+                    # Ignore ALL audio during minimum wait period
+                    if elapsed < min_wait:
+                        self.audio.reset()  # keep clearing false triggers
+                        time.sleep(0.1)
+                        continue
+
+                    if has_audio:
+                        # Audio is primary — splash sound = bite
+                        if self.audio.triggered:
+                            self.log(f">> Bite! ({time.time()-t0:.1f}s)")
+                            bite = True
+                            self.audio.reset()
+                            break
+                    else:
+                        # No audio — fallback: sample bobber region for brightness change
+                        # This is less reliable but better than nothing
+                        b = bright(sample(bob_x, bob_y))
+                        # Very dark = bobber went underwater
+                        if b < 30:
+                            # Check a few times to make sure it's not just a dark wave
+                            dark_count = 0
+                            for _ in range(3):
+                                time.sleep(0.05)
+                                if bright(sample(bob_x, bob_y)) < 30: dark_count += 1
+                            if dark_count >= 2:
+                                self.log(f">> Bite! (visual, {time.time()-t0:.1f}s)")
+                                bite = True; break
+                    time.sleep(0.08)
+
+                if not self.running: break
+                if not bite:
+                    self.log(">> No bite — recasting...")
+                    time.sleep(recast_dly); continue
+
+                # ── REEL IN (single click) ──
+                time.sleep(0.05)
+                user32.mouse_event(0x0002, 0, 0, 0, 0)
+                time.sleep(0.08)
+                user32.mouse_event(0x0004, 0, 0, 0, 0)
+                self.log(">> Reel!")
+                if not self.running: break
+
+                # ── QTE — constantly watch center for 4 seconds after reel ──
+                qte_done = False
+                qte_start = time.time()
+                while self.running and (time.time() - qte_start) < 4.0:
+                    state = check_qte_center()
+                    if state == "white":
+                        # Verify it's actually a QTE letter, not a speech bubble
+                        # Read twice to confirm a real T/G/F/R letter is present
+                        verify1 = read_qte_letter_fast(qte_size)
+                        time.sleep(0.03)
+                        verify2 = read_qte_letter_fast(qte_size)
+                        if not verify1 or not verify2:
+                            # No valid letter found — false trigger (speech bubble, etc)
+                            continue
+                        
+                        self.log(">> QTE DETECTED!")
+                        if cfg.get("sounds_enabled",True): play_sound("rare")
+                        qte_done = True; self.qte_count += 1
+
+                        # Counter QTE — intentionally fail every 5th QTE
+                        if cfg.get("counter_qte",False) and self.qte_count % 5 == 0:
+                            self.log(f"  Counter QTE — failing #{self.qte_count}")
+                            time.sleep(3.0)
+                            break
+
+                        presses = 0; tq = time.time()
+                        current_letter = ""
+                        blank_streak = 0
+
+                        # QTE LOOP — stability focused
+                        # - gc.collect every 5 presses to prevent stale frames
+                        # - require 5 consecutive same reads to CHANGE letter
+                        # - don't press during blanks (wait for clear read)
+                        change_count = 0  # consecutive reads of a new letter
+                        change_candidate = ""
+                        
+                        while self.running and (time.time()-tq) < 15.0:
+                            letter = read_qte_letter_fast(qte_size)
+
+                            if not letter:
+                                # Check green
+                                cx, cy = get_roblox_center()
+                                px = sample(cx, cy)
+                                if px[1] > 130 and px[0] < 100 and px[2] < 100:
+                                    self.log(f">> QTE COMPLETE! ({presses} presses)")
+                                    break
+
+                                blank_streak += 1
+                                change_count = 0
+                                # Don't press during blanks — wait for clear read
+                                if blank_streak >= 10:
+                                    px2 = sample(cx, cy)
+                                    if px2[1] > 130 and px2[0] < 100 and px2[2] < 100:
+                                        self.log(f">> QTE COMPLETE! ({presses} presses)")
+                                    else:
+                                        self.log(f">> QTE ended ({presses} presses)")
+                                    break
+                                time.sleep(0.03)
+                                continue
+
+                            blank_streak = 0
+
+                            # Letter change logic — require 5 consecutive same reads
+                            if letter != current_letter:
+                                if letter == change_candidate:
+                                    change_count += 1
+                                else:
+                                    change_candidate = letter
+                                    change_count = 1
+                                
+                                # First letter: accept after 2 reads
+                                # Changing letter: need 5 consecutive
+                                needed = 2 if not current_letter else 5
+                                if change_count >= needed:
+                                    if current_letter:
+                                        self.log(f"  QTE changed: {current_letter} to {letter} @{presses}")
+                                    else:
+                                        self.log(f"  QTE pressing: {letter}")
+                                    current_letter = letter
+                                    change_count = 0
+                                
+                                # Don't press wrong letter — skip this cycle
+                                if current_letter and letter != current_letter:
+                                    time.sleep(0.03)
+                                    continue
+
+                            if current_letter:
+                                keyboard.press(current_letter.lower())
+                                time.sleep(0.04)
+                                keyboard.release(current_letter.lower())
+                                presses += 1
+                                # Clean memory every 5 presses
+                                if presses % 5 == 0:
+                                    gc.collect()
+                                time.sleep(0.12)
+
+                        time.sleep(2.5)  # wait for drop to register
+                        gc.collect()
+                        break
+                    time.sleep(0.03)  # check every 30ms
+                if not self.running: break
+
+                # ── CATCH — wait before recasting ──
+                self.catches += 1
+                self.log(f">> Catch #{self.catches}{' (RARE)' if qte_done else ''}")
+                if not qte_done and cfg.get("sounds_enabled",True): play_sound("fish")
+                # Wait for catch animation + drop to register before next cast
+                time.sleep(recast_dly)
+
+                # Clean up memory from image grabs
+                gc.collect()
+
+                # Rebind hotkeys periodically
+                if self.catches % 30 == 0 and self.app_ref:
+                    try: self.app_ref._safe_rebind()
+                    except: pass
+
+            except Exception as e:
+                self.log(f"Error: {e}")
+                time.sleep(3.0)
+
+        self.log(f"=== STOPPED === ({self.catches} catches, {self.qte_count} QTEs)")
+
+
+# ── APP ───────────────────────────────────────────────────────
+class App(tk.Tk):
+    BG="#0d0d0f"; CARD="#16161a"; ACC="#c9943a"; ACC2="#e8b84a"; FG="#f0f0f0"; DIM="#6b6b7a"; ENT="#0a0a0d"
+
+    def _apply_theme(self,name):
+        if name=="custom":
+            for k in ["BG","CARD","ACC","ACC2","FG","DIM","ENT"]:
+                setattr(self,k,self.cfg.get(f"_custom_{k.lower()}",getattr(self,k)))
+            THEMES["custom"]={k:getattr(self,k) for k in ["BG","CARD","ACC","ACC2","FG","DIM","ENT"]}
+        else:
+            t=THEMES.get(name,THEMES["default"])
+            for k in t: setattr(self,k,t[k])
+
+    def __init__(self):
+        super().__init__()
+        self.cfg=load_cfg(); self._apply_theme(self.cfg.get("ui_theme","default"))
+        self.eng=Engine(); self.eng.log_cb=self._log; self.eng.status_cb=self._set_status; self.eng.app_ref=self
+        self._lv=self._ll=self._lk=self._kh=None
+        self._picking=False; self._pick_target=None; self._log_lines=[]; self._vars={}
+        self.title("Bridger: WESTERN Macro v1.50"); self.resizable(True,True)
+        self.configure(bg=self.BG); self.protocol("WM_DELETE_WINDOW",self._close)
+        self.geometry("380x520"); self._center(); self._build(); self._rebind()
+        self.bind("<Button-1>",self._cancel)
+        self.bind_all("<Button-1>",lambda e:self.focus_set() if not isinstance(e.widget,(tk.Entry,tk.Spinbox,ttk.Combobox)) else None,add="+")
+        self.after(500,self._startup_checks)
+
+    def _startup_checks(self):
+        if not ctypes.windll.shell32.IsUserAnAdmin(): self._log("⚠ Not admin — run as Administrator")
+        if self.cfg.get("bob_x",0)==0: self._log("⚠ Cast point not set! Expand FISHING SETUP")
+        sm_w = user32.GetSystemMetrics(0); sm_h = user32.GetSystemMetrics(1)
+        cx, cy = get_roblox_center()
+        self._log(f"✓ Screen: {sm_w}x{sm_h}  QTE target: ({cx},{cy})")
+        if self.cfg.get("qte_box_x",0) != 0:
+            self._log("✓ QTE Box position saved — open box to activate")
+        else:
+            self._log("⚠ QTE Box not set — using screen center")
+        if _AUDIO_OK: self._log("✓ Audio — bite detection ready")
+        else: self._log("⚠ No PyAudioWPatch — using visual fallback")
+
+    def _center(self):
+        self.update_idletasks()
+        self.geometry(f"380x520+{(self.winfo_screenwidth()-400)//2}+{(self.winfo_screenheight()-520)//2}")
+
+    def _build(self):
+        B,C,A,A2,F,D = self.BG,self.CARD,self.ACC,self.ACC2,self.FG,self.DIM
+
+        # ──── HEADER ────
+        hdr=tk.Frame(self,bg=B); hdr.pack(fill="x",padx=20,pady=(14,0))
+        tk.Label(hdr,text="🎣",bg=B,fg=A,font=("Consolas",18)).pack(side="left")
+        tk.Label(hdr,text=" BRIDGER: WESTERN",bg=B,fg=F,font=("Consolas",14,"bold")).pack(side="left")
+        self._log_canvas=tk.Canvas(hdr,width=18,height=16,bg=B,highlightthickness=0,cursor="hand2")
+        self._log_canvas.pack(side="right",padx=(0,2))
+        self._log_icon_open=False
+        def _dli(h=False):
+            c=self._log_canvas; c.delete("all"); col=A if h else D
+            if not self._log_icon_open:
+                for yy in [4,8,12]: c.create_line(2,yy,16,yy,fill=col,width=1.5)
+            else: c.create_line(3,5,9,12,fill=col,width=1.5); c.create_line(15,5,9,12,fill=col,width=1.5)
+        _dli(); self._draw_log_icon=_dli
+        self._log_canvas.bind("<Button-1>",lambda e:self._toggle_log())
+        self._log_canvas.bind("<Enter>",lambda e:_dli(True)); self._log_canvas.bind("<Leave>",lambda e:_dli())
+        tk.Label(self,text="AFK Fishing  •  by DevoExplorer  v1.50",bg=B,fg=D,font=("Consolas",8)).pack(pady=(2,0))
+
+        # ──── SOCIAL ────
+        social=tk.Frame(self,bg=B); social.pack(pady=(2,6))
+        # YouTube — rounded rect + play triangle
+        ytc=tk.Canvas(social,width=34,height=24,bg=B,highlightthickness=0,cursor="hand2"); ytc.pack(side="left",padx=5)
+        def _yt(col):
+            ytc.delete("all"); r=5; x1,y1,x2,y2=1,1,33,23
+            ytc.create_arc(x1,y1,x1+r*2,y1+r*2,start=90,extent=90,fill=col,outline=col)
+            ytc.create_arc(x2-r*2,y1,x2,y1+r*2,start=0,extent=90,fill=col,outline=col)
+            ytc.create_arc(x1,y2-r*2,x1+r*2,y2,start=180,extent=90,fill=col,outline=col)
+            ytc.create_arc(x2-r*2,y2-r*2,x2,y2,start=270,extent=90,fill=col,outline=col)
+            ytc.create_rectangle(x1+r,y1,x2-r,y2,fill=col,outline=col)
+            ytc.create_rectangle(x1,y1+r,x2,y2-r,fill=col,outline=col)
+            ytc.create_polygon(13,7,13,17,23,12,fill="white")
+        _yt("#550000"); ytc.bind("<Enter>",lambda e:_yt("#ff0000")); ytc.bind("<Leave>",lambda e:_yt("#550000"))
+        ytc.bind("<Button-1>",lambda e:webbrowser.open("https://youtube.com/@devexplorer-k6f?si=XOZR8DrhbG0Oa_yv"))
+        # Discord — body + ears + goggle eyes
+        dcc=tk.Canvas(social,width=26,height=22,bg=B,highlightthickness=0,cursor="hand2"); dcc.pack(side="left",padx=5)
+        def _dc(col):
+            dcc.delete("all")
+            dcc.create_arc(1,1,25,21,start=0,extent=180,fill=col,outline="")
+            dcc.create_rectangle(1,11,25,17,fill=col,outline="")
+            dcc.create_arc(1,9,9,21,start=180,extent=180,fill=col,outline="")
+            dcc.create_arc(17,9,25,21,start=180,extent=180,fill=col,outline="")
+            dcc.create_oval(6,7,11,12,fill="white",outline="")
+            dcc.create_oval(15,7,20,12,fill="white",outline="")
+        _dc("#1e2060"); dcc.bind("<Enter>",lambda e:_dc("#5865F2")); dcc.bind("<Leave>",lambda e:_dc("#1e2060"))
+        dcc.bind("<Button-1>",lambda e:webbrowser.open("https://discord.gg/TsBDySsJ9v"))
+        # TikTok — stem + top flag + note head with hole
+        ttc=tk.Canvas(social,width=22,height=24,bg=B,highlightthickness=0,cursor="hand2"); ttc.pack(side="left",padx=5)
+        def _tt(col):
+            ttc.delete("all")
+            ttc.create_rectangle(13,3,16,18,fill=col,outline="")
+            ttc.create_arc(13,1,22,10,start=0,extent=90,fill=col,outline="")
+            ttc.create_rectangle(16,3,19,6,fill=col,outline="")
+            ttc.create_oval(5,14,15,23,fill=col,outline="")
+            ttc.create_oval(7,16,13,21,fill=B,outline="")
+        _tt("#333340"); ttc.bind("<Enter>",lambda e:_tt("#ff0050")); ttc.bind("<Leave>",lambda e:_tt("#333340"))
+        ttc.bind("<Button-1>",lambda e:webbrowser.open("https://www.tiktok.com/@devoexplorer?_r=1&_t=ZT-94yX9VcDT7F"))
+
+        # ──── STATUS BAR ────
+        sc=tk.Frame(self,bg=C); sc.pack(fill="x",padx=20,pady=(0,6))
+        si=tk.Frame(sc,bg=C); si.pack(fill="x",padx=14,pady=8)
+        self._dot=tk.Label(si,text="●",bg=C,fg="#2a2a35",font=("Consolas",16)); self._dot.pack(side="left")
+        self._slbl=tk.Label(si,text="  OFFLINE",bg=C,fg=D,font=("Consolas",12,"bold")); self._slbl.pack(side="left")
+        self._overlay=None
+        self._btn=tk.Button(si,text="START",bg=A,fg="white",font=("Consolas",10,"bold"),relief="flat",padx=14,pady=5,cursor="hand2",activebackground="#a07020",command=self._toggle)
+        self._btn.pack(side="right")
+
+        # ──── LOG (hidden) ────
+        from tkinter import scrolledtext as _st
+        self._log_panel=_st.ScrolledText(self,bg="#0a0a0d",fg=A2,font=("Consolas",7),height=6,relief="flat",highlightthickness=1,highlightbackground="#1a1a24",state="disabled")
+        self._log_panel_visible=False
+
+        # ──── HOTKEYS ────
+        self._make_section("HOTKEYS","_hk")
+        hi=tk.Frame(self._hk_frame,bg=C); hi.pack(fill="x",padx=14,pady=6)
+        for lbl,key in [("Start","start_key"),("Stop","stop_key"),("Force Close","close_key")]:
+            self._row(hi,lbl,key)
+
+        # ──── FISHING OPTIONS ────
+        self._make_section("FISHING OPTIONS","_fo")
+        mf=tk.Frame(self._fo_frame,bg=C); mf.pack(fill="x",padx=14,pady=6)
+
+        # Rod slot
+        rf=tk.Frame(mf,bg=C); rf.pack(anchor="w",fill="x",pady=2)
+        tk.Label(rf,text="Rod hotbar slot:",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._rod_slot=tk.StringVar(value=str(self.cfg.get("rod_slot","2")))
+        tk.Spinbox(rf,from_=0,to=9,textvariable=self._rod_slot,width=3,bg=self.ENT,fg=F,font=("Consolas",9),relief="flat",highlightthickness=1,highlightbackground="#2a2a35",buttonbackground="#1a1a24").pack(side="left",padx=4)
+
+        # Bait
+        tk.Frame(mf,bg="#2a2a35",height=1).pack(fill="x",pady=(4,4))
+        self._use_bait=tk.BooleanVar(value=self.cfg.get("use_bait",False))
+        tk.Checkbutton(mf,text="Using Bait",variable=self._use_bait,bg=C,fg=F,selectcolor=self.ENT,activebackground=C,font=("Consolas",9,"bold"),highlightthickness=0).pack(anchor="w")
+        bf=tk.Frame(mf,bg=C); bf.pack(anchor="w",padx=(18,0),pady=(1,4))
+        tk.Label(bf,text="Bait slot:",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._bait_slot=tk.StringVar(value=str(self.cfg.get("bait_slot","3")))
+        tk.Spinbox(bf,from_=0,to=9,textvariable=self._bait_slot,width=3,bg=self.ENT,fg=F,font=("Consolas",9),relief="flat",highlightthickness=1,highlightbackground="#2a2a35",buttonbackground="#1a1a24").pack(side="left",padx=4)
+
+        # Audio threshold
+        tk.Frame(mf,bg="#2a2a35",height=1).pack(fill="x",pady=(4,4))
+
+        # Min wait times
+        mw1=tk.Frame(mf,bg=C); mw1.pack(anchor="w",fill="x",pady=2)
+        tk.Label(mw1,text="Min wait (bait):",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._min_wait_bait=tk.DoubleVar(value=float(self.cfg.get("min_wait_bait",6.5)))
+        tk.Spinbox(mw1,from_=1.0,to=30.0,increment=0.5,textvariable=self._min_wait_bait,width=4,bg=self.ENT,fg=F,font=("Consolas",9),relief="flat",highlightthickness=1,highlightbackground="#2a2a35",buttonbackground="#1a1a24").pack(side="left",padx=4)
+        tk.Label(mw1,text="secs",bg=C,fg=D,font=("Consolas",7)).pack(side="left")
+
+        mw2=tk.Frame(mf,bg=C); mw2.pack(anchor="w",fill="x",pady=2)
+        tk.Label(mw2,text="Min wait (no bait):",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._min_wait_nobait=tk.DoubleVar(value=float(self.cfg.get("min_wait_nobait",17.5)))
+        tk.Spinbox(mw2,from_=1.0,to=30.0,increment=0.5,textvariable=self._min_wait_nobait,width=4,bg=self.ENT,fg=F,font=("Consolas",9),relief="flat",highlightthickness=1,highlightbackground="#2a2a35",buttonbackground="#1a1a24").pack(side="left",padx=4)
+        tk.Label(mw2,text="secs",bg=C,fg=D,font=("Consolas",7)).pack(side="left")
+
+        tk.Frame(mf,bg="#2a2a35",height=1).pack(fill="x",pady=(4,4))
+        at=tk.Frame(mf,bg=C); at.pack(anchor="w",fill="x",pady=2)
+        tk.Label(at,text="Audio sensitivity:",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._audio_thresh=tk.DoubleVar(value=float(self.cfg.get("audio_thresh",0.015)))
+        tk.Spinbox(at,from_=0.005,to=0.1,increment=0.005,textvariable=self._audio_thresh,width=6,format="%.3f",bg=self.ENT,fg=F,font=("Consolas",9),relief="flat",highlightthickness=1,highlightbackground="#2a2a35",buttonbackground="#1a1a24").pack(side="left",padx=4)
+        ToolTip(at,"RMS volume threshold. Lower = more sensitive. The splash sound triggers the bite click. Default 0.015 works for most setups.")
+
+        # Recast delay
+        rd=tk.Frame(mf,bg=C); rd.pack(anchor="w",fill="x",pady=2)
+        tk.Label(rd,text="Delay after catch:",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._recast_delay=tk.DoubleVar(value=float(self.cfg.get("recast_delay",1.5)))
+        tk.Spinbox(rd,from_=0.5,to=5.0,increment=0.5,textvariable=self._recast_delay,width=4,bg=self.ENT,fg=F,font=("Consolas",9),relief="flat",highlightthickness=1,highlightbackground="#2a2a35",buttonbackground="#1a1a24").pack(side="left",padx=4)
+        tk.Label(rd,text="secs",bg=C,fg=D,font=("Consolas",7)).pack(side="left")
+
+        # QTE size
+        qs=tk.Frame(mf,bg=C); qs.pack(anchor="w",fill="x",pady=2)
+        tk.Label(qs,text="QTE OCR size:",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._qte_size=tk.IntVar(value=int(self.cfg.get("qte_size",60)))
+        tk.Spinbox(qs,from_=30,to=100,increment=5,textvariable=self._qte_size,width=4,bg=self.ENT,fg=F,font=("Consolas",9),relief="flat",highlightthickness=1,highlightbackground="#2a2a35",buttonbackground="#1a1a24").pack(side="left",padx=4)
+        tk.Label(qs,text="px  T G F R",bg=C,fg=A2,font=("Consolas",7)).pack(side="left",padx=4)
+
+        tk.Frame(mf,bg="#2a2a35",height=1).pack(fill="x",pady=(4,4))
+        self._sounds=tk.BooleanVar(value=self.cfg.get("sounds_enabled",True))
+        tk.Checkbutton(mf,text="Sounds",variable=self._sounds,bg=C,fg=D,selectcolor=self.ENT,activebackground=C,font=("Consolas",8),highlightthickness=0).pack(anchor="w")
+        self._counter_qte=tk.BooleanVar(value=self.cfg.get("counter_qte",False))
+        tk.Checkbutton(mf,text="Counter QTE",variable=self._counter_qte,bg=C,fg=D,selectcolor=self.ENT,activebackground=C,font=("Consolas",8),highlightthickness=0).pack(anchor="w")
+        ToolTip(mf,"Intentionally fails every 5th QTE minigame to look more human. Helps avoid anti-macro detection.")
+
+        # ──── FISHING SETUP ────
+        self._pix_labels={}
+        self._make_section("FISHING SETUP","_fs")
+        ci=tk.Frame(self._fs_frame,bg=C); ci.pack(fill="x",padx=14,pady=8)
+        tk.Label(ci,text="HOW TO SET UP:\n1. Equip rod and cast your line\n2. Hover where your line lands in the water\n3. Click 'Set Cast Point' (3s countdown)\n4. Click 'QTE Box' and drag the box over\n   where the QTE circle appears\n5. SAVE when green",bg=C,fg=D,font=("Consolas",8),justify="left").pack(anchor="w",pady=(0,6))
+
+        # Cast point
+        r1=tk.Frame(ci,bg=C); r1.pack(fill="x",pady=2)
+        tk.Button(r1,text="Set Cast Point",bg="#1a1a24",fg=A2,font=("Consolas",8),relief="flat",padx=8,pady=3,cursor="hand2",command=lambda:self._pick("bob")).pack(side="left")
+        x=self.cfg.get("bob_x",0); y=self.cfg.get("bob_y",0)
+        lbl1=tk.Label(r1,text="not set" if x==0 else f"({x},{y})",bg=C,fg=A if x!=0 else D,font=("Consolas",8))
+        lbl1.pack(side="left",padx=8); self._pix_labels["bob"]=lbl1
+
+        # QTE Box
+        r2=tk.Frame(ci,bg=C); r2.pack(fill="x",pady=4)
+        self._qte_box_win=None
+        self._qte_box_btn=tk.Button(r2,text="⬡ QTE Box",bg=A,fg="white",font=("Consolas",8,"bold"),relief="flat",padx=8,pady=3,cursor="hand2",command=self._toggle_qte_box)
+        self._qte_box_btn.pack(side="left")
+        self._qte_box_lbl=tk.Label(r2,text="not set" if self.cfg.get("qte_box_x",0)==0 else "active",bg=C,fg=D,font=("Consolas",8))
+        self._qte_box_lbl.pack(side="left",padx=8)
+
+        tk.Button(ci,text="▶ Test QTE Detection",bg="#1a1a24",fg=A2,font=("Consolas",8,"bold"),relief="flat",padx=10,pady=4,cursor="hand2",command=self._test_qte).pack(anchor="w",pady=(8,2))
+
+        # ──── SAVE ────
+        sv=tk.Frame(self,bg=B); sv.pack(pady=(2,2))
+        tk.Button(sv,text="SAVE",bg="#1a1a24",fg=A2,font=("Consolas",9,"bold"),relief="flat",padx=14,pady=4,cursor="hand2",command=self._save).pack(side="left",padx=2)
+
+        stat=tk.Frame(self,bg=B); stat.pack(fill="x",padx=20,pady=(0,4))
+        self._session_lbl=tk.Label(stat,text="",bg=B,fg=D,font=("Consolas",8)); self._session_lbl.pack(side="left")
+        self._catch_lbl=tk.Label(stat,text="",bg=B,fg=A2,font=("Consolas",8)); self._catch_lbl.pack(side="left",padx=(8,0))
+        self._status_line=tk.Label(stat,text="",bg=B,fg=A,font=("Consolas",8)); self._status_line.pack(side="right")
+        self._session_start=None; self._tick_session()
+
+        # ──── THEME / OVERLAY ────
+        tb=tk.Frame(self,bg=C); tb.pack(fill="x",padx=20,pady=(2,4))
+        tbi=tk.Frame(tb,bg=C); tbi.pack(fill="x",padx=10,pady=6)
+        tk.Label(tbi,text="Theme:",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._theme_var=tk.StringVar(value=self.cfg.get("ui_theme","default"))
+        _tm=ttk.Combobox(tbi,textvariable=self._theme_var,values=list(THEMES.keys()),width=10,state="readonly",font=("Consolas",8))
+        _tm.pack(side="left",padx=(4,4)); _tm.bind("<<ComboboxSelected>>",self._change_theme)
+        tk.Button(tbi,text="✦",bg="#1a1a24",fg=A,font=("Consolas",9),relief="flat",padx=4,pady=1,cursor="hand2",command=self._open_theme_creator).pack(side="left",padx=(0,6))
+        self._overlay_btn=tk.Button(tbi,text="⬡ Overlay",bg=A,fg="white",font=("Consolas",7,"bold"),relief="flat",padx=8,pady=2,cursor="hand2",command=self._toggle_overlay)
+        self._overlay_btn.pack(side="left",padx=(0,6))
+        tk.Label(tbi,text="Op:",bg=C,fg=D,font=("Consolas",8)).pack(side="left")
+        self._ov_opacity=tk.DoubleVar(value=self.cfg.get("overlay_opacity",0.88))
+        tk.Scale(tbi,from_=0.3,to=1.0,resolution=0.05,orient="horizontal",variable=self._ov_opacity,bg=C,fg=D,troughcolor=self.ENT,highlightthickness=0,font=("Consolas",7),length=55,showvalue=False,command=lambda v:self._update_ov_opacity()).pack(side="left",padx=2)
+        self._ov_lbl=tk.Label(tbi,text=f"{self._ov_opacity.get():.0%}",bg=C,fg=A2,font=("Consolas",8)); self._ov_lbl.pack(side="left")
+
+    # ── COLLAPSIBLE SECTION ───────────────────────────────────
+    def _make_section(self,title,attr):
+        B,C,D=self.BG,self.CARD,self.DIM
+        hdr=tk.Frame(self,bg=B); hdr.pack(fill="x",padx=20,pady=(4,0))
+        var=tk.BooleanVar(value=False); setattr(self,f"{attr}_open",var)
+        btn=tk.Label(hdr,text=f"▶ {title}",bg=B,fg=D,font=("Consolas",8,"bold"),cursor="hand2")
+        btn.pack(anchor="w"); setattr(self,f"{attr}_btn",btn)
+        frm=tk.Frame(self,bg=C); frm.pack(fill="x",padx=20,pady=(0,6)); frm.pack_forget(); setattr(self,f"{attr}_frame",frm)
+        def _toggle(e=None):
+            if var.get(): frm.pack_forget(); var.set(False); btn.config(text=f"▶ {title}")
+            else: frm.pack(fill="x",padx=20,pady=(0,6),after=btn.master); var.set(True); btn.config(text=f"▼ {title}")
+        btn.bind("<Button-1>",_toggle)
+
+    # ── HOTKEY ROW ────────────────────────────────────────────
+    def _row(self,parent,label,key):
+        r=tk.Frame(parent,bg=self.CARD); r.pack(fill="x",pady=2)
+        tk.Label(r,text=label,bg=self.CARD,fg=self.DIM,font=("Consolas",9),width=13,anchor="w").pack(side="left")
+        var=tk.StringVar(value=self.cfg.get(key,"")); self._vars[key]=var
+        lbl=tk.Label(r,textvariable=var,bg=self.ENT,fg=self.FG,font=("Consolas",10),width=10,relief="flat",cursor="hand2",highlightthickness=1,highlightbackground="#2a2a35")
+        lbl.pack(side="right"); lbl.bind("<Button-1>",lambda e,v=var,l=lbl,k=key:self._listen(v,l,k,e))
+    def _listen(self,var,lbl,key,event):
+        self._cancel(None); self._lv=var; self._ll=lbl; self._lk=key
+        self._listen_start_time = time.time()  # prevent immediate cancel
+        lbl.config(fg=self.ACC2,highlightbackground=self.ACC2); var.set("Press key...")
+        self._kh=keyboard.on_press(self._got_key,suppress=False); return "break"
+    def _got_key(self,event):
+        if not self._lv: return
+        # Ignore mouse-related events
+        if 'mouse' in event.name.lower() or 'button' in event.name.lower(): return
+        name={f"f{i}":f"F{i}" for i in range(1,13)}.get(event.name.lower(),event.name)
+        self._lv.set(name); self.cfg[self._lk]=name
+        if self._ll: self._ll.config(fg=self.FG,highlightbackground="#2a2a35")
+        try: keyboard.unhook(self._kh)
+        except: pass
+        self._lv=self._ll=self._lk=None; self.after(100,self._rebind)
+    def _cancel(self,e):
+        if not self._lv: return
+        # Don't cancel if we JUST started listening (within 200ms) — prevents
+        # the root <Button-1> handler from immediately canceling the listen
+        if hasattr(self, '_listen_start_time') and time.time() - self._listen_start_time < 0.2:
+            return
+        self._lv.set(self.cfg.get(self._lk,""))
+        if self._ll: self._ll.config(fg=self.FG,highlightbackground="#2a2a35")
+        try: keyboard.unhook(self._kh)
+        except: pass
+        self._lv=self._ll=self._lk=None
+
+    # ── PIXEL PICKER ──────────────────────────────────────────
+    def _pick(self,key):
+        if self._picking: return
+        self._picking=True; self._pick_target=key; lbl=self._pix_labels[key]
+        self.attributes("-topmost",True); self._status_line.config(text="Hover target — 3s...")
+        lbl.config(text="3...",fg=self.ACC2)
+        self.after(1000,lambda:lbl.config(text="2...")); self.after(2000,lambda:lbl.config(text="1..."))
+        self.after(3000,lambda:(self._do_pick(),self.attributes("-topmost",False)))
+    def _do_pick(self):
+        key=self._pick_target; x,y=pyautogui.position()
+        self.cfg[f"{key}_x"]=x; self.cfg[f"{key}_y"]=y
+        self._pix_labels[key].config(text=f"({x},{y})",fg=self.ACC)
+        self._log(f"Set {key}: ({x},{y})")
+        self._picking=False; self._pick_target=None
+    def _test_qte(self):
+        cx, cy = get_roblox_center()
+        state = check_qte_center()
+        sm0 = user32.GetSystemMetrics(0); sm1 = user32.GetSystemMetrics(1)
+        self._log(f"Screen: {sm0}x{sm1}  Center: ({cx},{cy})  State: {state}")
+        if state == "white":
+            qsz = int(self._qte_size.get())
+            letter = read_qte_letter_fast(qsz)
+            self._log(f"  Letter: {letter}" if letter else "  No letter detected")
+
+    def _toggle_qte_box(self):
+        """Toggle the QTE detection box overlay."""
+        if self._qte_box_win and self._qte_box_win.winfo_exists():
+            # Save position and close
+            self.cfg["qte_box_x"]=self._qte_box_win.winfo_x()
+            self.cfg["qte_box_y"]=self._qte_box_win.winfo_y()
+            self.cfg["qte_box_w"]=self._qte_box_win.winfo_width()
+            self.cfg["qte_box_h"]=self._qte_box_win.winfo_height()
+            _qte_box["active"]=False
+            self._qte_box_win.destroy(); self._qte_box_win=None
+            self._qte_box_btn.config(bg=self.ACC)
+            self._qte_box_lbl.config(text="off",fg=self.DIM)
+            return
+
+        # Create the box overlay
+        bx=self.cfg.get("qte_box_x",0); by=self.cfg.get("qte_box_y",0)
+        bw=self.cfg.get("qte_box_w",120); bh=self.cfg.get("qte_box_h",120)
+        if bx==0 and by==0:
+            # Default to screen center
+            bx=user32.GetSystemMetrics(0)//2-60; by=user32.GetSystemMetrics(1)//2-60
+        
+        box=tk.Toplevel(self); box.overrideredirect(True)
+        box.attributes("-topmost",True,"-alpha",0.4)
+        box.geometry(f"{bw}x{bh}+{bx}+{by}")
+        box.config(bg="",highlightthickness=3,highlightbackground=self.ACC)
+        # Make interior click-through by using a transparent canvas
+        cv=tk.Canvas(box,bg=self.ACC,highlightthickness=0); cv.pack(fill="both",expand=True)
+        cv.config(bg=self.BG)
+
+        # Drag
+        box._dx=box._dy=0
+        def _ds(e): box._dx=e.x; box._dy=e.y
+        def _dm(e):
+            nx=box.winfo_x()+e.x-box._dx; ny=box.winfo_y()+e.y-box._dy
+            box.geometry(f"{box.winfo_width()}x{box.winfo_height()}+{nx}+{ny}")
+            _qte_box["x"]=nx; _qte_box["y"]=ny
+        cv.bind("<ButtonPress-1>",_ds); cv.bind("<B1-Motion>",_dm)
+
+        # Resize grip
+        grip=tk.Label(box,text="⋱",bg=self.BG,fg=self.ACC,font=("Consolas",9),cursor="bottom_right_corner")
+        grip.place(relx=1.0,rely=1.0,anchor="se")
+        def _rs(e): box._rx=e.x_root; box._ry=e.y_root; return "break"
+        def _rm(e):
+            nw=max(60,box.winfo_width()+(e.x_root-box._rx)); nh=max(60,box.winfo_height()+(e.y_root-box._ry))
+            box.geometry(f"{nw}x{nh}+{box.winfo_x()}+{box.winfo_y()}")
+            box._rx=e.x_root; box._ry=e.y_root
+            _qte_box["w"]=nw; _qte_box["h"]=nh
+            return "break"
+        grip.bind("<ButtonPress-1>",_rs); grip.bind("<B1-Motion>",_rm)
+
+        self._qte_box_win=box
+        _qte_box["active"]=True; _qte_box["x"]=bx; _qte_box["y"]=by; _qte_box["w"]=bw; _qte_box["h"]=bh
+        self._qte_box_btn.config(bg=self.ACC2)
+        self._qte_box_lbl.config(text="active",fg=self.ACC)
+        self._log(f"QTE Box: ({bx},{by}) {bw}x{bh}")
+
+    # ── GATHER / SAVE ─────────────────────────────────────────
+    def _gather(self):
+        s=dict(self.cfg)
+        for k,v in self._vars.items(): s[k]=v.get().strip()
+        s["rod_slot"]=self._rod_slot.get().strip(); s["use_bait"]=self._use_bait.get()
+        s["bait_slot"]=self._bait_slot.get().strip()
+        try: s["audio_thresh"]=float(self._audio_thresh.get())
+        except: pass
+        try: s["recast_delay"]=float(self._recast_delay.get())
+        except: pass
+        try: s["min_wait_bait"]=float(self._min_wait_bait.get())
+        except: pass
+        try: s["min_wait_nobait"]=float(self._min_wait_nobait.get())
+        except: pass
+        s["qte_size"]=int(self._qte_size.get()); s["sounds_enabled"]=self._sounds.get()
+        s["overlay_opacity"]=self._ov_opacity.get(); s["counter_qte"]=self._counter_qte.get()
+        # Save QTE box position if it exists
+        if hasattr(self,"_qte_box_win") and self._qte_box_win and self._qte_box_win.winfo_exists():
+            s["qte_box_x"]=self._qte_box_win.winfo_x(); s["qte_box_y"]=self._qte_box_win.winfo_y()
+            s["qte_box_w"]=self._qte_box_win.winfo_width(); s["qte_box_h"]=self._qte_box_win.winfo_height()
+        return s
+    def _save(self): self.cfg=self._gather(); save_cfg(self.cfg); self._log("Saved."); self._rebind()
+    def _toggle(self):
+        if self.eng.running: self.eng.stop()
+        else: self.cfg=self._gather(); self.eng.cfg=self.cfg; self.eng.start(self.cfg)
+    def _rebind(self):
+        try: keyboard.unhook_all_hotkeys()
+        except: pass
+        time.sleep(0.05); s=self._gather(); res=[]
+        for key,fn in [(s["start_key"],lambda:self.after(0,self._toggle)),(s["stop_key"],lambda:self.after(0,self.eng.stop)),(s["close_key"],lambda:os._exit(0))]:
+            try: keyboard.add_hotkey(key,fn,suppress=False); res.append(f"✓{key}")
+            except: res.append(f"✗{key}")
+        self._log("Keys: "+"  ".join(res))
+    def _safe_rebind(self):
+        """Thread-safe rebind — schedules rebind on main thread."""
+        self.after(0, self._rebind)
+
+    # ── LOG ────────────────────────────────────────────────────
+    def _log(self,msg):
+        self._log_lines.append(msg)
+        if len(self._log_lines)>500: self._log_lines=self._log_lines[-300:]
+        def _do():
+            self._status_line.config(text=msg[:80])
+            if self._log_panel_visible:
+                self._log_panel.config(state="normal"); self._log_panel.insert("end",msg+"\n"); self._log_panel.see("end"); self._log_panel.config(state="disabled")
+            if hasattr(self,"_overlay_action") and self._overlay and self._overlay.winfo_exists(): self._overlay_action.config(text=msg[:35])
+        self.after(0,_do)
+    def _toggle_log(self):
+        if self._log_panel_visible:
+            self._log_panel.pack_forget(); self._log_panel_visible=False; self._log_icon_open=False; self._draw_log_icon()
+        else:
+            self._log_panel.pack(fill="x",padx=20,pady=(0,6),after=self._btn.master.master)
+            self._log_panel_visible=True; self._log_icon_open=True; self._draw_log_icon()
+            self._log_panel.config(state="normal"); self._log_panel.delete("1.0","end")
+            for l in self._log_lines[-100:]: self._log_panel.insert("end",l+"\n")
+            self._log_panel.see("end"); self._log_panel.config(state="disabled")
+
+    # ── SESSION / STATUS ──────────────────────────────────────
+    def _tick_session(self):
+        if self.eng.running:
+            if not self._session_start: self._session_start=time.time()
+            e=int(time.time()-self._session_start); m,s=divmod(e,60); h,m=divmod(m,60)
+            self._session_lbl.config(text=f"⏱ {h}:{m:02d}:{s:02d}" if h else f"⏱ {m}:{s:02d}")
+            self._catch_lbl.config(text=f"🐟 {self.eng.catches}")
+        else: self._session_lbl.config(text=""); self._catch_lbl.config(text=""); self._session_start=None
+        self.after(1000,self._tick_session)
+    def _set_status(self,active):
+        def _do():
+            if active: self._dot.config(fg=self.ACC); self._slbl.config(fg=self.FG,text="  ACTIVE"); self._btn.config(text="STOP",bg="#333340")
+            else: self._dot.config(fg="#2a2a35"); self._slbl.config(fg=self.DIM,text="  OFFLINE"); self._btn.config(text="START",bg=self.ACC); self._session_start=None
+            if hasattr(self,"_overlay") and self._overlay and self._overlay.winfo_exists():
+                c=self.ACC if active else self.DIM; self._overlay_dot.config(fg=c)
+                self._overlay_lbl.config(text="ACTIVE" if active else "OFFLINE",fg=c)
+                self._overlay_toggle.config(text="STOP" if active else "START",bg=self.CARD if active else self.ACC)
+        self.after(0,_do)
+
+    # ── EXPORT / IMPORT ───────────────────────────────────────
+    # ── THEME ─────────────────────────────────────────────────
+    def _change_theme(self,event=None):
+        import tkinter.messagebox as mb
+        name=self._theme_var.get(); self.cfg["ui_theme"]=name; save_cfg(self.cfg)
+        mb.showinfo("Theme",f"'{name}' — restart to apply.",parent=self)
+    def _open_theme_creator(self):
+        import tkinter.colorchooser as cc
+        tw=tk.Toplevel(self); tw.title("Custom Theme"); tw.geometry("320x380"); tw.config(bg="#0d0d0f"); tw.attributes("-topmost",True)
+        tk.Label(tw,text="CREATE CUSTOM THEME",bg="#0d0d0f",fg=self.ACC,font=("Consolas",11,"bold")).pack(pady=(12,8))
+        colors={k:self.cfg.get(f"_custom_{k.lower()}",getattr(self,k)) for k in ["BG","CARD","ACC","ACC2","FG","DIM","ENT"]}
+        labels={"BG":"Background","CARD":"Panels","ACC":"Accent 1","ACC2":"Accent 2","FG":"Text","DIM":"Dim","ENT":"Inputs"}
+        swatches={}
+        def _pick(k):
+            r=cc.askcolor(color=colors[k],title=labels[k],parent=tw)
+            if r and r[1]: colors[k]=r[1]; swatches[k].config(bg=colors[k])
+        for k in colors:
+            r=tk.Frame(tw,bg="#0d0d0f"); r.pack(fill="x",padx=20,pady=2)
+            tk.Label(r,text=labels[k],bg="#0d0d0f",fg="#aaa",font=("Consolas",8),width=12,anchor="w").pack(side="left")
+            sw=tk.Label(r,text="  ",bg=colors[k],width=4,relief="solid",cursor="hand2",font=("Consolas",8))
+            sw.pack(side="left",padx=4); sw.bind("<Button-1>",lambda e,kk=k:_pick(kk)); swatches[k]=sw
+        def _apply():
+            THEMES["custom"]=dict(colors)
+            for k,v in colors.items(): self.cfg[f"_custom_{k.lower()}"]=v
+            self.cfg["ui_theme"]="custom"; save_cfg(self.cfg)
+            import tkinter.messagebox as mb; mb.showinfo("Theme","Saved! Restart to apply.",parent=tw); tw.destroy()
+        tk.Button(tw,text="APPLY",bg=self.ACC,fg="white",font=("Consolas",9,"bold"),relief="flat",padx=16,pady=6,cursor="hand2",command=_apply).pack(pady=(12,12))
+
+    # ── OVERLAY ───────────────────────────────────────────────
+    def _update_ov_opacity(self):
+        op=self._ov_opacity.get(); self._ov_lbl.config(text=f"{op:.0%}")
+        if hasattr(self,"_overlay") and self._overlay and self._overlay.winfo_exists(): self._overlay.attributes("-alpha",op)
+    def _toggle_overlay(self):
+        if hasattr(self,"_overlay") and self._overlay and self._overlay.winfo_exists():
+            self.cfg["overlay_x"]=self._overlay.winfo_x(); self.cfg["overlay_y"]=self._overlay.winfo_y()
+            self.cfg["overlay_w"]=self._overlay.winfo_width(); self.cfg["overlay_h"]=self._overlay.winfo_height()
+            self._overlay.destroy(); self._overlay=None; self._overlay_btn.config(bg=self.ACC); return
+        B,A,D,C=self.BG,self.ACC,self.DIM,self.CARD
+        ov=tk.Toplevel(self); ov.overrideredirect(True); ov.attributes("-topmost",True,"-alpha",self._ov_opacity.get())
+        _w=max(180,self.cfg.get("overlay_w",220)); _h=max(80,self.cfg.get("overlay_h",95))
+        _x=self.cfg.get("overlay_x",20); _y=self.cfg.get("overlay_y",20)
+        ov.geometry(f"{_w}x{_h}+{_x}+{_y}"); ov.config(bg=B)
+        # Drag
+        ov._dx=ov._dy=0
+        def _ds(e): ov._dx=e.x; ov._dy=e.y
+        def _dm(e): ov.geometry(f"{ov.winfo_width()}x{ov.winfo_height()}+{ov.winfo_x()+e.x-ov._dx}+{ov.winfo_y()+e.y-ov._dy}")
+        def _drag(w): w.bind("<ButtonPress-1>",_ds); w.bind("<B1-Motion>",_dm)
+        # Resize
+        ov._rx=ov._ry=0
+        def _rs(e): ov._rx=e.x_root; ov._ry=e.y_root
+        def _rm(e):
+            nw=max(180,ov.winfo_width()+(e.x_root-ov._rx)); nh=max(80,ov.winfo_height()+(e.y_root-ov._ry))
+            ov.geometry(f"{nw}x{nh}+{ov.winfo_x()}+{ov.winfo_y()}"); ov._rx=e.x_root; ov._ry=e.y_root
+        tk.Frame(ov,bg=A,height=2).pack(fill="x")
+        top=tk.Frame(ov,bg=B); top.pack(fill="x",padx=6,pady=(3,0)); _drag(top)
+        tl=tk.Label(top,text="BRIDGER v1.50",bg=B,fg=D,font=("Consolas",7,"bold")); tl.pack(side="left"); _drag(tl)
+        cl=tk.Label(top,text="✕",bg=B,fg=D,font=("Consolas",9),cursor="hand2"); cl.pack(side="right")
+        cl.bind("<Button-1>",lambda e:self._toggle_overlay())
+        cl.bind("<Enter>",lambda e:cl.config(fg=A)); cl.bind("<Leave>",lambda e:cl.config(fg=D))
+        mid=tk.Frame(ov,bg=B); mid.pack(fill="x",padx=8,pady=(4,1)); _drag(mid)
+        act=self.eng.running; col=A if act else D
+        self._overlay_dot=tk.Label(mid,text="●",bg=B,fg=col,font=("Consolas",18)); self._overlay_dot.pack(side="left",padx=(0,4)); _drag(self._overlay_dot)
+        self._overlay_lbl=tk.Label(mid,text="ACTIVE" if act else "OFFLINE",bg=B,fg=col,font=("Consolas",10,"bold")); self._overlay_lbl.pack(side="left"); _drag(self._overlay_lbl)
+        def _ov_t():
+            if self.eng.running: self.eng.stop()
+            else: self.cfg=self._gather(); self.eng.cfg=self.cfg; self.eng.start(self.cfg)
+        self._overlay_toggle=tk.Button(mid,text="STOP" if act else "START",bg=A if not act else C,fg="white",font=("Consolas",8,"bold"),relief="flat",padx=10,pady=2,cursor="hand2",command=_ov_t)
+        self._overlay_toggle.pack(side="right")
+        bot=tk.Frame(ov,bg=B); bot.pack(fill="both",expand=True,padx=8,pady=(0,2)); _drag(bot)
+        self._overlay_action=tk.Label(bot,text="—",bg=B,fg=D,font=("Consolas",7),anchor="nw"); self._overlay_action.pack(side="left",fill="both",expand=True); _drag(self._overlay_action)
+        # Resize grip — must NOT propagate to parent drag handler
+        grip=tk.Label(bot,text="⋱",bg=B,fg="#333340",font=("Consolas",9),cursor="bottom_right_corner")
+        grip.pack(side="right",anchor="se")
+        def _grip_start(e):
+            ov._rx=e.x_root; ov._ry=e.y_root
+            return "break"  # stop propagation to parent drag
+        def _grip_move(e):
+            nw=max(180,ov.winfo_width()+(e.x_root-ov._rx)); nh=max(80,ov.winfo_height()+(e.y_root-ov._ry))
+            ov.geometry(f"{nw}x{nh}+{ov.winfo_x()}+{ov.winfo_y()}"); ov._rx=e.x_root; ov._ry=e.y_root
+            return "break"  # stop propagation to parent drag
+        grip.bind("<ButtonPress-1>",_grip_start)
+        grip.bind("<B1-Motion>",_grip_move)
+        self._overlay=ov; self._overlay_btn.config(bg=self.ACC2)
+
+    def _close(self):
+        if hasattr(self,"_overlay") and self._overlay and self._overlay.winfo_exists():
+            self.cfg["overlay_x"]=self._overlay.winfo_x(); self.cfg["overlay_y"]=self._overlay.winfo_y()
+            self.cfg["overlay_w"]=self._overlay.winfo_width(); self.cfg["overlay_h"]=self._overlay.winfo_height()
+        self.eng.stop(); save_cfg(self._gather()); self.destroy(); sys.exit(0)
+
+if __name__=="__main__":
+    App().mainloop()
